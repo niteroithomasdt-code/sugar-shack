@@ -30,17 +30,36 @@ function save() {
 // ---------- cards ----------
 const SUITS = ['S', 'H', 'D', 'C'];
 const RANKS = ['2','3','4','5','6','7','8','9','10','J','Q','K','A'];
-function rankVal(r) { return RANKS.indexOf(r) + 2; }
+function rankVal(r) {
+  if (r === 'BJ') return 16; // Big Joker: highest trump
+  if (r === 'LJ') return 15; // Little Joker: second-highest trump
+  return RANKS.indexOf(r) + 2;
+}
 function cardSuit(c) { return c.slice(-1); }
 function cardRank(c) { return c.slice(0, -1); }
-function newDeck() {
-  const d = [];
-  for (const s of SUITS) for (const r of RANKS) d.push(r + s);
+function shuffleDeck(d) {
   for (let i = d.length - 1; i > 0; i--) {
     const j = crypto.randomInt(i + 1);
     const t = d[i]; d[i] = d[j]; d[j] = t;
   }
   return d;
+}
+function newDeck() {
+  const d = [];
+  for (const s of SUITS) for (const r of RANKS) d.push(r + s);
+  return shuffleDeck(d);
+}
+// Spades deck: Big + Little Joker in, 2 of clubs + 2 of diamonds out = 52.
+// Jokers are encoded as spades (BJS/LJS) so they follow, lead, break, and
+// trump exactly like spades, ranked above the Ace of spades.
+function newSpadesDeck() {
+  const d = [];
+  for (const s of SUITS) for (const r of RANKS) {
+    const c = r + s;
+    if (c !== '2C' && c !== '2D') d.push(c);
+  }
+  d.push('BJS', 'LJS');
+  return shuffleDeck(d);
 }
 function sortHand(hand) {
   const order = { S: 0, H: 1, D: 2, C: 3 };
@@ -1344,7 +1363,8 @@ function botBid(hand) {
   for (const s of SUITS) {
     const cards = bySuit[s].sort((x, y) => y - x);
     for (const v of cards) {
-      if (v === 14) est += 1;
+      if (v >= 15) est += 1; // jokers: near-sure books
+      else if (v === 14) est += 1;
       else if (v === 13) est += cards.length > 1 ? 0.8 : 0.4;
       else if (v === 12) est += cards.length > 2 ? 0.5 : 0.2;
     }
@@ -1369,8 +1389,12 @@ function botPlay(table, seat) {
       const led = cardSuit(table.trick[0].card);
       const ducking = byVal.filter(c => cardSuit(c) === led && rankVal(cardRank(c)) < rankVal(cardRank(winCard)));
       if (ducking.length) return ducking[ducking.length - 1];
-      const nonSpade = byVal.filter(c => cardSuit(c) !== 'S');
-      return (nonSpade.length ? nonSpade : byVal)[ (nonSpade.length ? nonSpade : byVal).length - 1 ];
+      // void: shed highest card that cannot win (non-spades lose to any led
+      // suit; a joker would trump in and bust the nil, so never shed it here)
+      const losers = byVal.filter(c => cardSuit(c) !== 'S');
+      if (losers.length) return losers[losers.length - 1];
+      const lowSpades = byVal.filter(c => rankVal(cardRank(c)) < 15);
+      return lowSpades.length ? lowSpades[lowSpades.length - 1] : byVal[0];
     }
     return byVal[0];
   }
@@ -1406,7 +1430,7 @@ function botPlay(table, seat) {
 
 // ---------- game flow ----------
 function startHand(table) {
-  const deck = newDeck();
+  const deck = newSpadesDeck();
   table.hands = [0,1,2,3].map(i => sortHand(deck.slice(i * 13, i * 13 + 13)));
   table.bids = [null, null, null, null];
   table.books = [0, 0, 0, 0];
@@ -2177,6 +2201,8 @@ button:disabled { opacity: 0.45; }
 .playing-card.red { color: #c0392b; }
 .playing-card .r { font-size: 20px; line-height: 1; }
 .playing-card .s { font-size: 22px; line-height: 1; }
+.playing-card .joker-lbl { font-size: 11px; line-height: 1.15; letter-spacing: 0.5px; text-align: center; color: #7a1f1f; }
+.playing-card.joker-card { background: #fff3d6; border: 2px solid #c0392b; }
 .hand { display: flex; justify-content: center; padding: 6px 2px 2px; }
 .hand button.playing-card { width: 12vw; max-width: 52px; height: 78px; margin: 0 -2.5vw; padding: 0; flex: none; position: relative; }
 @media (min-width: 560px) { .hand button.playing-card { margin: 0 -9px; } }
@@ -2260,7 +2286,7 @@ input[type=range] { padding: 0; }
     <button id="houseBtn" class="secondary">House View</button>
     <button id="logoutBtn" class="secondary">Log out</button>
   </div>
-  <div class="small">Spades: follow suit, spades are trump and cannot lead until broken, nil is +100/-100, 10 bags = -100, first team to 500.<br>Tonk: 5 cards each. Draw, meld 3+ of a kind or runs, hit melds, discard. Dealt 49/50 is TONK and pays double. Drop at the start of your turn with the strictly lowest count to win; caught droppers pay double. Losers pay their hand count.<br>Knock: dominoes, 6 tiles each, draw then discard, FALL with the lowest count (-3), caught is +6. Automatics on the deal pay double. Negative wins: first to -15.<br>Moon: 3 players, bid 4-7 or Shoot the Moon, name trump, first to 21.<br>Hold'em and Craps are PLAY CHIPS ONLY — no cash value, no buy-ins, no payments.</div>
+  <div class="small">Spades: Big Joker highest trump, Little Joker second (both above Ace of spades; 2 of clubs and 2 of diamonds are out). Jokers count as spades. Follow suit, spades cannot lead until broken, nil is +100/-100, 10 bags = -100, first team to 500.<br>Tonk: 5 cards each. Draw, meld 3+ of a kind or runs, hit melds, discard. Dealt 49/50 is TONK and pays double. Drop at the start of your turn with the strictly lowest count to win; caught droppers pay double. Losers pay their hand count.<br>Knock: dominoes, 6 tiles each, draw then discard, FALL with the lowest count (-3), caught is +6. Automatics on the deal pay double. Negative wins: first to -15.<br>Moon: 3 players, bid 4-7 or Shoot the Moon, name trump, first to 21.<br>Hold'em and Craps are PLAY CHIPS ONLY — no cash value, no buy-ins, no payments.</div>
 </div>
 
 <div id="houseView" class="hidden">
@@ -2323,11 +2349,13 @@ function show(view) {
   ['authView','homeView','tableView','houseView'].forEach(function(v) { el(v).classList.toggle('hidden', v !== view); });
 }
 function cardHtml(card, extraClass) {
+  if (card === 'BJS') return '<span class="joker-lbl">BIG<br>JOKER</span><span class="s">♠</span>';
+  if (card === 'LJS') return '<span class="joker-lbl">LITTLE<br>JOKER</span><span class="s">♠</span>';
   var suit = card.slice(-1);
   var rank = card.slice(0, -1);
-  var red = (suit === 'H' || suit === 'D') ? ' red' : '';
   return '<span class="r">' + rank + '</span><span class="s">' + SUIT_SYMBOL[suit] + '</span>';
 }
+function jokerCls(card) { return (card === 'BJS' || card === 'LJS') ? ' joker-card' : ''; }
 function refreshMe() {
   return api('GET', '/api/me').then(function(j) {
     me = j.user;
@@ -2444,7 +2472,7 @@ function render(t) {
     var rel = (p.seat - t.mySeat + 4) % 4;
     var suit = p.card.slice(-1);
     var red = (suit === 'H' || suit === 'D') ? ' red' : '';
-    area += '<div class="trick-card playing-card' + red + '" style="' + trickPos[rel] + '">' + cardHtml(p.card) + '</div>';
+    area += '<div class="trick-card playing-card' + red + jokerCls(p.card) + '" style="' + trickPos[rel] + '">' + cardHtml(p.card) + '</div>';
   });
   el('tableArea').innerHTML = area;
   var msg = t.message || '';
@@ -2472,7 +2500,7 @@ function render(t) {
     var suit = card.slice(-1);
     var red = (suit === 'H' || suit === 'D') ? ' red' : '';
     var legal = t.legal.indexOf(card) !== -1;
-    var cls = 'playing-card' + red + (t.phase === 'playing' && t.turn === t.mySeat ? (legal ? ' legal' : ' illegal') : '');
+    var cls = 'playing-card' + red + jokerCls(card) + (t.phase === 'playing' && t.turn === t.mySeat ? (legal ? ' legal' : ' illegal') : '');
     hh += '<button class="' + cls + '" data-card="' + card + '">' + cardHtml(card) + '</button>';
   });
   el('handRow').innerHTML = hh;
