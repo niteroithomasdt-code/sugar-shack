@@ -768,6 +768,7 @@ function moonView(table, user, mySeat) {
 db.house = db.house || {};
 db.houseSessions = db.houseSessions || {};
 db.notifications = db.notifications || [];
+db.purchases = db.purchases || [];
 function notify(type, text) {
   db.notifications.unshift({
     id: crypto.randomBytes(6).toString('hex'), type: type, text: text,
@@ -816,8 +817,10 @@ function houseData() {
       })
     })),
     customers: Object.values(db.users).map(u => ({
-      name: u.name, email: u.email, createdAt: u.createdAt || null
+      id: u.id, name: u.name, email: u.email, createdAt: u.createdAt || null,
+      hostPass: !!u.hostPass
     })),
+    purchases: db.purchases,
     notifications: db.notifications,
     unseen: db.notifications.filter(n => !n.seen).length
   };
@@ -1581,6 +1584,22 @@ function readBody(req) {
     });
   });
 }
+function readRawBody(req) {
+  return new Promise(resolve => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > 1000000) { req.destroy(); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', () => resolve(Buffer.alloc(0)));
+  });
+}
+function publicUser(user) {
+  return { id: user.id, name: user.name, email: user.email, hostPass: !!user.hostPass };
+}
 function tableView(table, user) {
   const mySeat = table.seats.findIndex(s => s && s.userId === user.id);
   return {
@@ -1635,6 +1654,78 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (req.method === 'GET' && url.pathname === '/api/health') return sendJson(res, 200, { ok: true });
+  if (req.method === 'POST' && url.pathname === '/api/webhooks/lemonsqueezy') {
+    const secret = process.env.LEMON_WEBHOOK_SECRET || '';
+    const raw = await readRawBody(req);
+    if (!secret) return sendJson(res, 401, { error: 'Webhook secret is not configured.' });
+    const given = String(req.headers['x-signature'] || '').trim().toLowerCase();
+    const expected = crypto.createHmac('sha256', secret).update(raw).digest('hex');
+    const givenBuf = Buffer.from(given, 'utf8');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (givenBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(givenBuf, expectedBuf)) {
+      return sendJson(res, 401, { error: 'Bad webhook signature.' });
+    }
+    let payload = {};
+    try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { return sendJson(res, 400, { error: 'Bad webhook JSON.' }); }
+    const eventName = String((payload.meta && payload.meta.event_name) || payload.event_name || payload.event || '');
+    const data = payload.data || {};
+    const attrs = data.attributes || {};
+    const email = String(attrs.user_email || attrs.email || '').trim().toLowerCase();
+    const orderId = String(data.id || attrs.order_id || attrs.identifier || '');
+    if (eventName !== 'order_created' && eventName !== 'order_refunded') {
+      return sendJson(res, 200, { ok: true, ignored: eventName || 'unknown' });
+    }
+    if (!email || !orderId) return sendJson(res, 400, { error: 'Webhook missing buyer email or order id.' });
+    db.purchases = db.purchases || [];
+    const user = Object.values(db.users).find(u => u.email === email) || null;
+    let purchase = db.purchases.find(x => String(x.orderId) === orderId);
+    if (eventName === 'order_created') {
+      if (purchase && purchase.status === 'paid') {
+        if (user && !user.hostPass) { user.hostPass = true; save(); }
+        return sendJson(res, 200, { ok: true, duplicate: true });
+      }
+      if (!purchase) {
+        purchase = {
+          orderId: orderId, email: email,
+          total: (attrs.total === undefined ? null : attrs.total),
+          currency: attrs.currency || null,
+          status: 'paid', matched: !!user,
+          at: attrs.created_at || new Date().toISOString(),
+          recordedAt: new Date().toISOString()
+        };
+        db.purchases.unshift(purchase);
+      } else {
+        purchase.status = 'paid'; purchase.matched = !!user;
+      }
+      if (user) user.hostPass = true;
+      notify('hostpass', 'Host Pass purchased: ' + email + ' (order ' + orderId + ')' + (user ? '' : ' — no Sugar Shack account with that email yet'));
+      save();
+      return sendJson(res, 200, { ok: true, granted: !!user });
+    }
+    // order_refunded
+    if (purchase && purchase.status === 'refunded') {
+      return sendJson(res, 200, { ok: true, duplicate: true });
+    }
+    if (!purchase) {
+      purchase = {
+        orderId: orderId, email: email,
+        total: (attrs.total === undefined ? null : attrs.total),
+        currency: attrs.currency || null,
+        status: 'refunded', matched: !!user,
+        at: attrs.created_at || new Date().toISOString(),
+        recordedAt: new Date().toISOString()
+      };
+      db.purchases.unshift(purchase);
+    } else {
+      purchase.status = 'refunded';
+      purchase.refundedAt = new Date().toISOString();
+    }
+    const otherPaid = db.purchases.some(x => String(x.orderId) !== orderId && x.email === email && x.status === 'paid');
+    if (user && !otherPaid) user.hostPass = false;
+    notify('hostpass', 'Host Pass refunded: ' + email + ' (order ' + orderId + ')' + (otherPaid ? ' — another paid pass remains' : ' — pass revoked'));
+    save();
+    return sendJson(res, 200, { ok: true, revoked: !!(user && !otherPaid) });
+  }
   if (process.env.TEST_HOOKS === '1' && req.method === 'POST' && url.pathname === '/api/test/eval') {
     const body = await readBody(req);
     const cards = (body.cards || []).map(String);
@@ -1657,11 +1748,11 @@ const server = http.createServer(async (req, res) => {
     if (!name || !email.includes('@') || password.length < 6) return sendJson(res, 400, { error: 'Name, valid email, and a password of 6+ characters required.' });
     if (Object.values(db.users).some(u => u.email === email)) return sendJson(res, 400, { error: 'That email already has an account. Log in instead.' });
     const salt = crypto.randomBytes(16).toString('hex');
-    const user = { id: crypto.randomBytes(8).toString('hex'), name: name, email: email, salt: salt, hash: hashPassword(password, salt), createdAt: new Date().toISOString() };
+    const user = { id: crypto.randomBytes(8).toString('hex'), name: name, email: email, salt: salt, hash: hashPassword(password, salt), hostPass: false, createdAt: new Date().toISOString() };
     db.users[user.id] = user;
     notify('signup', 'New signup: ' + user.name + ' (' + user.email + ')');
     const token = makeSession(user.id);
-    return sendJson(res, 200, { user: { id: user.id, name: user.name, email: user.email } },
+    return sendJson(res, 200, { user: publicUser(user) },
       { 'Set-Cookie': 'spades_session=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000' });
   }
   if (req.method === 'POST' && url.pathname === '/api/login') {
@@ -1671,7 +1762,7 @@ const server = http.createServer(async (req, res) => {
     const user = Object.values(db.users).find(u => u.email === email);
     if (!user || hashPassword(password, user.salt) !== user.hash) return sendJson(res, 401, { error: 'Wrong email or password.' });
     const token = makeSession(user.id);
-    return sendJson(res, 200, { user: { id: user.id, name: user.name, email: user.email } },
+    return sendJson(res, 200, { user: publicUser(user) },
       { 'Set-Cookie': 'spades_session=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=2592000' });
   }
   if (req.method === 'POST' && url.pathname === '/api/logout') {
@@ -1741,6 +1832,17 @@ const server = http.createServer(async (req, res) => {
       save();
       return sendJson(res, 200, { ok: true });
     }
+    if (req.method === 'POST' && url.pathname === '/api/house/hostpass') {
+      if (role !== 'house') return sendJson(res, 403, { error: 'Only the house code can grant or revoke a Host Pass.' });
+      const targetEmail = String(body.email || '').trim().toLowerCase();
+      const target = (body.userId && db.users[String(body.userId)]) ||
+        Object.values(db.users).find(u => u.email === targetEmail);
+      if (!target) return sendJson(res, 404, { error: 'Customer not found.' });
+      target.hostPass = !!body.hostPass;
+      notify('hostpass', 'Host Pass ' + (target.hostPass ? 'granted to ' : 'revoked from ') + target.name + ' (' + target.email + ') by the house');
+      save();
+      return sendJson(res, 200, { ok: true, email: target.email, hostPass: !!target.hostPass });
+    }
     if (req.method === 'POST' && url.pathname === '/api/house/notifications/seen') {
       db.notifications.forEach(n => { n.seen = true; });
       save();
@@ -1763,11 +1865,12 @@ const server = http.createServer(async (req, res) => {
     const myTables = Object.values(db.tables)
       .filter(t => t.seats.some(s => s && s.userId === user.id))
       .map(t => ({ code: t.code, phase: t.phase, game: t.game || 'spades' }));
-    return sendJson(res, 200, { user: { id: user.id, name: user.name, email: user.email }, tables: myTables });
+    return sendJson(res, 200, { user: publicUser(user), checkoutUrl: process.env.CHECKOUT_URL || null, tables: myTables });
   }
   if (!user) return sendJson(res, 401, { error: 'Sign in first.' });
 
   if (req.method === 'POST' && url.pathname === '/api/tables') {
+    if (!user.hostPass) return sendJson(res, 403, { error: 'Host Pass required to create a table. The Host Pass is $9.99 one time, lifetime — friends join free.', code: 'HOST_PASS_REQUIRED' });
     const body = await readBody(req);
     const game = ['tonk','knock','moon','holdem','craps'].includes(body.game) ? body.game : 'spades';
     const seatCount = game === 'holdem' ? 9 : (game === 'craps' ? 8 : 4);
@@ -2274,12 +2377,19 @@ input[type=range] { padding: 0; }
 <div id="homeView" class="hidden">
   <div class="card-box">
     <div class="msg" id="helloMsg"></div>
+    <div id="hostPassCard" class="card-box hidden">
+      <div class="msg">Host Pass - $9.99 one time, lifetime. Host unlimited tables, all six games. Friends join free.</div>
+      <div class="small">Joining a table is always free. Creating your own tables takes the Host Pass. Use the same email at checkout as your Sugar Shack account so your pass turns on by itself. Play chips only - no real gambling, no cash prizes, no payouts. The pass buys hosting access, nothing else.</div>
+      <button id="buyHostPassBtn" disabled>Host Pass checkout opening soon - ask the house</button>
+    </div>
+    <div id="createBox" class="hidden">
     <button id="createBtn">Create a Spades table</button>
     <button id="createTonkBtn" class="secondary">Create a Tonk table</button>
     <button id="createKnockBtn" class="secondary">Create a Knock table (dominoes)</button>
     <button id="createMoonBtn" class="secondary">Create a Moon table (3-player dominoes)</button>
     <button id="createHoldemBtn" class="secondary">Create a Hold'em table (play chips)</button>
     <button id="createCrapsBtn" class="secondary">Create a Street Craps table (play chips)</button>
+    </div>
     <input id="joinCodeIn" placeholder="Join code (example: K7QX2)" style="text-transform:uppercase">
     <button id="joinBtn" class="secondary">Join table</button>
     <div id="myTables"></div>
@@ -2336,6 +2446,7 @@ input[type=range] { padding: 0; }
 </div>
 <script>
 var me = null;
+var checkoutUrl = null;
 var currentCode = null;
 var pollTimer = null;
 var SUIT_SYMBOL = { S: '♠', H: '♥', D: '♦', C: '♣' };
@@ -2359,7 +2470,18 @@ function jokerCls(card) { return (card === 'BJS' || card === 'LJS') ? ' joker-ca
 function refreshMe() {
   return api('GET', '/api/me').then(function(j) {
     me = j.user;
+    checkoutUrl = j.checkoutUrl || null;
     el('helloMsg').textContent = 'Hey, ' + me.name + '.';
+    el('hostPassCard').classList.toggle('hidden', !!me.hostPass);
+    el('createBox').classList.toggle('hidden', !me.hostPass);
+    var buyBtn = el('buyHostPassBtn');
+    if (checkoutUrl) {
+      buyBtn.disabled = false;
+      buyBtn.textContent = 'Buy Host Pass - $9.99 one time';
+    } else {
+      buyBtn.disabled = true;
+      buyBtn.textContent = 'Host Pass checkout opening soon - ask the house';
+    }
     var html = '';
     j.tables.forEach(function(t) {
       html += '<button class="secondary" data-table="' + t.code + '">Back to ' + (t.game === 'tonk' ? 'Tonk' : (t.game === 'knock' ? 'Knock' : (t.game === 'moon' ? 'Moon' : (t.game === 'holdem' ? 'Holdem' : (t.game === 'craps' ? 'Craps' : 'Spades'))))) + ' table ' + t.code + ' (' + t.phase + ')</button>';
@@ -2933,7 +3055,22 @@ function loadHouseData() {
     html += '<div class="card-box"><div class="msg">Customers (' + j.customers.length + ')</div>';
     j.customers.forEach(function(c) {
       html += '<div class="lobby-seat"><span>' + c.name + '<br><span class="small">' + c.email +
-        (c.createdAt ? ' · joined ' + new Date(c.createdAt).toLocaleDateString() : '') + '</span></span></div>';
+        (c.createdAt ? ' · joined ' + new Date(c.createdAt).toLocaleDateString() : '') +
+        '<br>Host Pass: ' + (c.hostPass ? 'YES' : 'no') + '</span></span>' +
+        (j.role === 'house'
+          ? '<button class="host-pass-btn secondary" data-email="' + c.email + '" data-pass="' + (c.hostPass ? '0' : '1') + '">' + (c.hostPass ? 'Revoke pass' : 'Grant pass') + '</button>'
+          : '') +
+        '</div>';
+    });
+    html += '</div>';
+    var purchases = j.purchases || [];
+    html += '<div class="card-box"><div class="msg">Host Pass purchases (' + purchases.length + ')</div>';
+    if (!purchases.length) html += '<div class="small">No purchases yet.</div>';
+    purchases.slice(0, 50).forEach(function(pu) {
+      var amt = (pu.total === null || pu.total === undefined) ? '' : ' · $' + (Number(pu.total) / 100).toFixed(2);
+      html += '<div class="lobby-seat"><span>' + pu.email + '<br><span class="small">order ' + pu.orderId + amt +
+        ' · ' + pu.status + (pu.matched ? '' : ' · no matching account') +
+        (pu.at ? ' · ' + new Date(pu.at).toLocaleString() : '') + '</span></span></div>';
     });
     html += '</div>';
     if (j.role === 'house') {
@@ -2957,6 +3094,12 @@ function loadHouseData() {
     Array.prototype.forEach.call(el('houseDataBox').querySelectorAll('.house-del'), function(b) {
       b.onclick = function() {
         api('POST', '/api/house/tables/' + b.getAttribute('data-code') + '/delete')
+          .then(loadHouseData).catch(function(e) { showErr(e.message); });
+      };
+    });
+    Array.prototype.forEach.call(el('houseDataBox').querySelectorAll('.host-pass-btn'), function(b) {
+      b.onclick = function() {
+        api('POST', '/api/house/hostpass', { email: b.getAttribute('data-email'), hostPass: b.getAttribute('data-pass') === '1' })
           .then(loadHouseData).catch(function(e) { showErr(e.message); });
       };
     });
@@ -3223,6 +3366,11 @@ el('signupBtn').onclick = function() {
     .then(function() { showErr(''); afterAuth(); }).catch(function(e) { showErr(e.message); });
 };
 el('logoutBtn').onclick = function() { api('POST', '/api/logout').then(function() { show('authView'); }); };
+el('buyHostPassBtn').onclick = function() {
+  if (!checkoutUrl || !me) return;
+  var sep = checkoutUrl.indexOf('?') === -1 ? '?' : '&';
+  window.location.href = checkoutUrl + sep + 'checkout[email]=' + encodeURIComponent(me.email);
+};
 el('createBtn').onclick = function() {
   api('POST', '/api/tables', { game: 'spades' }).then(function(j) { openTable(j.table.code); }).catch(function(e) { showErr(e.message); });
 };
